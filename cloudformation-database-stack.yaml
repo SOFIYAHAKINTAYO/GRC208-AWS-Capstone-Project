@@ -1,0 +1,259 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'GRC Platform - Database Infrastructure Stack | GRC208 Capstone | ICDFA'
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: grc-capstone
+    Description: Environment name prefix
+  DBUsername:
+    Type: String
+    Default: grcadmin
+    Description: RDS master username
+    NoEcho: false
+  DBPassword:
+    Type: String
+    Description: RDS master password (minimum 8 characters)
+    NoEcho: true
+    MinLength: 8
+  DBName:
+    Type: String
+    Default: grcdb
+    Description: Name of the GRC database
+
+Resources:
+
+  # ── KMS Key ───────────────────────────────────────────
+  GRCKMSKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: KMS key for GRC platform data encryption
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: Enable IAM User Permissions
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:aws:iam::${AWS::AccountId}:root'
+            Action: 'kms:*'
+            Resource: '*'
+          - Sid: Allow RDS Service
+            Effect: Allow
+            Principal:
+              Service: rds.amazonaws.com
+            Action:
+              - kms:Encrypt
+              - kms:Decrypt
+              - kms:GenerateDataKey
+            Resource: '*'
+      Tags:
+        - Key: Name
+          Value: !Sub '${EnvironmentName}-kms-key'
+        - Key: Project
+          Value: !Ref EnvironmentName
+
+  GRCKMSKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/${EnvironmentName}-key'
+      TargetKeyId: !Ref GRCKMSKey
+
+  # ── S3 Buckets ────────────────────────────────────────
+  EvidenceBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${EnvironmentName}-evidence-bucket-${AWS::AccountId}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !Ref GRCKMSKey
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: ArchiveOldEvidence
+            Status: Enabled
+            Transitions:
+              - TransitionInDays: 90
+                StorageClass: STANDARD_IA
+            ExpirationInDays: 2555
+      Tags:
+        - Key: Name
+          Value: !Sub '${EnvironmentName}-evidence-bucket'
+        - Key: Purpose
+          Value: AuditEvidence
+
+  ComplianceReportsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${EnvironmentName}-compliance-reports-${AWS::AccountId}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !Ref GRCKMSKey
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+      Tags:
+        - Key: Name
+          Value: !Sub '${EnvironmentName}-compliance-reports'
+        - Key: Purpose
+          Value: ComplianceReports
+
+  # ── DynamoDB Tables ───────────────────────────────────
+  ComplianceStatusTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${EnvironmentName}-compliance-status'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: controlId
+          AttributeType: S
+        - AttributeName: timestamp
+          AttributeType: S
+      KeySchema:
+        - AttributeName: controlId
+          KeyType: HASH
+        - AttributeName: timestamp
+          KeyType: RANGE
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !Ref GRCKMSKey
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${EnvironmentName}-compliance-status'
+
+  RiskRegisterTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${EnvironmentName}-risk-register'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: riskId
+          AttributeType: S
+        - AttributeName: assessmentDate
+          AttributeType: S
+      KeySchema:
+        - AttributeName: riskId
+          KeyType: HASH
+        - AttributeName: assessmentDate
+          KeyType: RANGE
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !Ref GRCKMSKey
+      Tags:
+        - Key: Name
+          Value: !Sub '${EnvironmentName}-risk-register'
+
+  # ── RDS Subnet Group ─────────────────────────────────
+  DBSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: !Sub 'Subnet group for ${EnvironmentName} RDS'
+      SubnetIds:
+        - !ImportValue
+          'Fn::Sub': '${EnvironmentName}-private-subnet-1-id'
+        - !ImportValue
+          'Fn::Sub': '${EnvironmentName}-private-subnet-2-id'
+      Tags:
+        - Key: Name
+          Value: !Sub '${EnvironmentName}-db-subnet-group'
+
+  # ── RDS MySQL Instance ────────────────────────────────
+  GRCDatabase:
+    Type: AWS::RDS::DBInstance
+    DependsOn: GRCKMSKey
+    Properties:
+      DBInstanceIdentifier: !Sub '${EnvironmentName}-db'
+      DBName: !Ref DBName
+      DBInstanceClass: db.t3.micro
+      Engine: mysql
+      EngineVersion: '8.0'
+      MasterUsername: !Ref DBUsername
+      MasterUserPassword: !Ref DBPassword
+      AllocatedStorage: '20'
+      StorageType: gp2
+      StorageEncrypted: true
+      KmsKeyId: !Ref GRCKMSKey
+      MultiAZ: false
+      PubliclyAccessible: false
+      DBSubnetGroupName: !Ref DBSubnetGroup
+      VPCSecurityGroups:
+        - !ImportValue
+          'Fn::Sub': '${EnvironmentName}-rds-sg-id'
+      BackupRetentionPeriod: 0
+      DeletionProtection: false
+      EnableCloudwatchLogsExports:
+        - error
+        - slowquery
+      Tags:
+        - Key: Name
+          Value: !Sub '${EnvironmentName}-database'
+        - Key: Project
+          Value: !Ref EnvironmentName
+    DeletionPolicy: Snapshot
+
+Outputs:
+  DBEndpoint:
+    Description: RDS MySQL endpoint address
+    Value: !GetAtt GRCDatabase.Endpoint.Address
+    Export:
+      Name: !Sub '${EnvironmentName}-db-endpoint'
+
+  DBPort:
+    Description: RDS MySQL port
+    Value: !GetAtt GRCDatabase.Endpoint.Port
+    Export:
+      Name: !Sub '${EnvironmentName}-db-port'
+
+  DBName:
+    Description: Database name
+    Value: !Ref DBName
+    Export:
+      Name: !Sub '${EnvironmentName}-db-name'
+
+  EvidenceBucketName:
+    Description: S3 evidence bucket name
+    Value: !Ref EvidenceBucket
+    Export:
+      Name: !Sub '${EnvironmentName}-evidence-bucket'
+
+  ComplianceReportsBucketName:
+    Description: S3 compliance reports bucket name
+    Value: !Ref ComplianceReportsBucket
+    Export:
+      Name: !Sub '${EnvironmentName}-reports-bucket'
+
+  ComplianceStatusTableName:
+    Description: DynamoDB compliance status table
+    Value: !Ref ComplianceStatusTable
+    Export:
+      Name: !Sub '${EnvironmentName}-compliance-table'
+
+  RiskRegisterTableName:
+    Description: DynamoDB risk register table
+    Value: !Ref RiskRegisterTable
+    Export:
+      Name: !Sub '${EnvironmentName}-risk-table'
+
+  KMSKeyId:
+    Description: KMS Key ID for encryption
+    Value: !Ref GRCKMSKey
+    Export:
+      Name: !Sub '${EnvironmentName}-kms-key-id'
